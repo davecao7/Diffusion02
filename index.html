@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Semi-Lagrangian Fluid Demo with Diffusion & Smooth Injection</title>
+<style>
+body { margin:0; overflow:hidden; background:white; }
+canvas { display:block; }
+</style>
+</head>
+<body>
+
+<script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+<script>
+
+// ----------------------
+// Simulation parameters
+// ----------------------
+const N = 128;
+const dt = 0.5;
+const diffusion = 0.2; // diffusion coefficient
+const decay = 0.99;    // dye fade per frame
+
+let dye = new Float32Array(N*N);
+let dyeTemp = new Float32Array(N*N);
+
+function idx(x,y){ return x + y*N; }
+
+// ----------------------
+// Velocity field: parabolic
+// ----------------------
+function velocity(x,y){
+    let ny = y / (N-1);
+    let u = 0.4 * ny * (1 - ny);
+    let v = 0;
+    return [u,v];
+}
+
+// ----------------------
+// Bilinear sampling
+// ----------------------
+function sample(field,x,y){
+    x = Math.max(0, Math.min(N-1.001, x));
+    y = Math.max(0, Math.min(N-1.001, y));
+    let x0 = Math.floor(x);
+    let y0 = Math.floor(y);
+    let x1 = Math.min(x0+1, N-1);
+    let y1 = Math.min(y0+1, N-1);
+    let sx = x - x0;
+    let sy = y - y0;
+    let f00 = field[idx(x0,y0)];
+    let f10 = field[idx(x1,y0)];
+    let f01 = field[idx(x0,y1)];
+    let f11 = field[idx(x1,y1)];
+    let a = f00*(1-sx) + f10*sx;
+    let b = f01*(1-sx) + f11*sx;
+    return a*(1-sy) + b*sy;
+}
+
+// ----------------------
+// Semi-Lagrangian advection
+// ----------------------
+function advect(){
+    dyeTemp.fill(0);
+    for(let y=0;y<N;y++){
+        for(let x=0;x<N;x++){
+            let [u,v] = velocity(x,y);
+            let px = x - dt * u * 20;
+            let py = y - dt * v * 20;
+            dyeTemp[idx(x,y)] = sample(dye, px, py);
+        }
+    }
+    [dye,dyeTemp] = [dyeTemp,dye];
+}
+
+// ----------------------
+// Diffusion
+// ----------------------
+function diffuse(){
+    dyeTemp.set(dye);
+    for(let y=1;y<N-1;y++){
+        for(let x=1;x<N-1;x++){
+            let i = idx(x,y);
+            dyeTemp[i] = dye[i] + diffusion * (
+                dye[idx(x+1,y)] + dye[idx(x-1,y)] +
+                dye[idx(x,y+1)] + dye[idx(x,y-1)] - 4*dye[i]
+            );
+        }
+    }
+    [dye,dyeTemp] = [dyeTemp,dye];
+}
+
+// ----------------------
+// Decay
+// ----------------------
+function decayDye(){
+    for(let i=0;i<N*N;i++){
+        dye[i] *= decay;
+    }
+}
+
+// ----------------------
+// Three.js setup
+// ----------------------
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(600, 400);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.OrthographicCamera(-1,1,1,-1,0,1);
+
+const texData = new Uint8Array(N*N*4);
+const texture = new THREE.DataTexture(texData, N, N, THREE.RGBAFormat);
+texture.needsUpdate = true;
+
+const material = new THREE.MeshBasicMaterial({ map: texture });
+const plane = new THREE.Mesh(new THREE.PlaneGeometry(2,2), material);
+scene.add(plane);
+
+// ----------------------
+// Update texture from simulation
+// ----------------------
+function updateTexture(){
+    for(let i=0;i<N*N;i++){
+        let c = Math.min(255, dye[i]*255);
+        texData[i*4] = 255 - c; // Red fades
+        texData[i*4+1] = 255 - c; // Green fades
+        texData[i*4+2] = 255; // Blue full
+        texData[i*4+3] = 255; // Alpha
+    }
+    texture.needsUpdate = true;
+}
+
+// ----------------------
+// Mouse interaction: continuous along path
+// ----------------------
+let mouseDown = false;
+let mouseX = 0, mouseY = 0;
+let prevMouseX = 0, prevMouseY = 0;
+const injectionRadius = 6;
+
+renderer.domElement.addEventListener("mousedown", (e) => {
+    mouseDown = true;
+    mouseX = e.clientX;
+    mouseY = e.clientY;
+    prevMouseX = mouseX;
+    prevMouseY = mouseY;
+});
+renderer.domElement.addEventListener("mouseup", () => mouseDown = false);
+renderer.domElement.addEventListener("mousemove", (e) => {
+    mouseX = e.clientX;
+    mouseY = e.clientY;
+});
+
+function injectAtPixel(px, py){
+    let rect = renderer.domElement.getBoundingClientRect();
+    let cx = Math.floor((px - rect.left)/rect.width * N);
+    let cy = Math.floor((1 - (py - rect.top)/rect.height) * N);
+
+    for(let dy=-injectionRadius; dy<=injectionRadius; dy++){
+        for(let dx=-injectionRadius; dx<=injectionRadius; dx++){
+            let x = cx + dx;
+            let y = cy + dy;
+            if(x > 0 && x < N && y > 0 && y < N && dx*dx + dy*dy <= injectionRadius*injectionRadius){
+                dye[idx(x,y)] = 1;
+            }
+        }
+    }
+}
+
+function injectDye(){
+    if(!mouseDown) return;
+
+    // Always inject at current mouse first
+    injectAtPixel(mouseX, mouseY);
+
+    // Then interpolate along the path if moved
+    let dx = mouseX - prevMouseX;
+    let dy = mouseY - prevMouseY;
+    let steps = Math.ceil(Math.sqrt(dx*dx + dy*dy));
+    for(let s=0;s<=steps;s++){
+        let ix = prevMouseX + dx * (s/steps);
+        let iy = prevMouseY + dy * (s/steps);
+        injectAtPixel(ix, iy);
+    }
+
+    prevMouseX = mouseX;
+    prevMouseY = mouseY;
+}
+// ----------------------
+// Animation loop
+// ----------------------
+function animate(){
+    advect();
+    diffuse();
+    decayDye();
+    injectDye();
+    updateTexture();
+    renderer.render(scene,camera);
+    requestAnimationFrame(animate);
+}
+
+animate();
+
+</script>
+</body>
+</html>
